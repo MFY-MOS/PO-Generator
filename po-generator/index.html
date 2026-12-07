@@ -18,7 +18,7 @@
 </style>
 <main>
 <h1>PO Generator</h1>
-<p>Load your supplier price list, select a currency, and enter your estimated purchase budget. Supplier-facing drafts show items and quantities only. Larger budgets require more products: 7–12 for small POs, 12–20 for medium POs, and 20–30 for large POs.</p>
+<p>Load your supplier price list, select a currency, and enter your estimated purchase budget. Monthly price lists are selected by PO creation date. Supplier-facing drafts show items and quantities only. Larger budgets require more products: 7–12 for small POs, 12–20 for medium POs, and 20–30 for large POs.</p>
 <form id="form">
 <div class="controls">
 <label>Price list<input id="file" type="file" accept=".xlsx,.xls,.csv"></label>
@@ -193,7 +193,7 @@ function detectPriceListColumns(row) {
   const usd = /\busd\b|\bus dollars?\b/;
   const hkd = /\bhkd\b|\bhong kong dollars?\b|\bhk dollars?\b/;
   return {
-    product: pick(heading => /^(product|item)( name| description)?$/.test(heading) ? 3 :
+    product: pick(heading => /^(product|item)( name| description| model)?$/.test(heading) ? 3 :
       /^(description|name|article|part name|material description|goods description)$/.test(heading) ? 2 :
       /^(sku|item code|product code|part number|model)$/.test(heading) ? 1 : 0),
     supplier: same(/^(supplier|vendor|seller|supplier name|vendor name|seller name)$/),
@@ -252,14 +252,23 @@ function readMappedPriceList(book, name, headerRow, columns, report = {}) {
   if (mapped.length !== new Set(mapped).size) throw new Error('Assign each column to only one field.');
   const perPack = column => columns.basis === 'pack' || (columns.basis === 'auto' &&
     /\b(?:per\s+(?:pack|carton|case)|pack\s+price|carton\s+price|case\s+price)\b|\/\s*(?:pack|case|carton)\b/i.test(String(rows[header][column] ?? '')));
+  const descriptorColumns = rows[header].flatMap((value, index) =>
+    !mapped.includes(index) && /^(colou?r\s*[/&]\s*variant|spec\s*&\s*region|condition)$/i.test(String(value ?? '').trim()) ? [index] : []);
   const catalog = new Map();
+  const productRowsByKey = new Map();
+  const conflicts = new Set();
   const firstRows = [];
+  const noteSkipped = row => {
+    skipped++;
+    if (firstRows.length < 10) firstRows.push(row);
+  };
   let skipped = 0, productRows = 0;
   for (let index = header + 1; index < rows.length; index++) {
     const row = rows[index];
     const text = column => String(row[column] ?? '').trim();
-    const name = text(columns.product);
-    if (!name) continue;
+    const model = text(columns.product);
+    if (!model) continue;
+    const name = [model, ...descriptorColumns.map(text).filter(Boolean)].join(' · ');
     if (++productRows > 100000) throw new Error('This worksheet exceeds 100,000 product rows.');
     const terms = text(columns.pack);
     const minimum = terms.match(/^(?:(?:At|From|Min\.?|Minimum|MOQ)\s*[:=]?\s*)?(\d{1,3}(?:,\d{3})+|\d+)\+?(?:\s|$)/i);
@@ -281,12 +290,27 @@ function readMappedPriceList(book, name, headerRow, columns, report = {}) {
       }
     }
     if (!Number.isSafeInteger(pack) || pack < 1 || (!product.USD && !product.HKD)) {
-      skipped++;
-      if (firstRows.length < 10) firstRows.push(firstRow + index);
+      noteSkipped(firstRow + index);
       continue;
     }
     const key = JSON.stringify([name, supplier, unit]);
     const existing = catalog.get(key);
+    if (columns.rejectConflictingPrices) {
+      if (conflicts.has(key)) {
+        noteSkipped(firstRow + index);
+        continue;
+      }
+      if (existing && pack === existing.pack && ['USD','HKD'].some(code =>
+          product[code] && existing[code] && (Number(product[code]).toPrecision(14) !== Number(existing[code]).toPrecision(14) ||
+          Boolean(product[code + 'PerPack']) !== Boolean(existing[code + 'PerPack'])))) {
+        conflicts.add(key);
+        catalog.delete(key);
+        noteSkipped(productRowsByKey.get(key));
+        noteSkipped(firstRow + index);
+        continue;
+      }
+      if (!existing || pack < existing.pack) productRowsByKey.set(key, firstRow + index);
+    }
     if (!existing || pack < existing.pack) catalog.set(key, product);
     else if (pack === existing.pack) {
       for (const currency of ['USD','HKD']) {
@@ -499,19 +523,19 @@ let catalogRecord;
 
 function showCatalog(record) {
   catalogRecord = record;
-  catalog = record?.products;
+  catalog = record?.products || (record?.months && Object.values(record.months).flat());
   availableCurrencies = new Set(['USD','HKD'].filter(code => catalog?.some(product => product[code])));
   for (const option of currency.options) option.disabled = Boolean(catalog) && !availableCurrencies.has(option.value);
   if (catalog && !availableCurrencies.has(currency.value)) currency.value = [...availableCurrencies][0];
   lastRequest = lastKey = null;
   catalogInfo.textContent = record
-    ? record.name + ' · ' + catalog.length.toLocaleString('en-US') + ' products loaded. Available prices: ' + [...availableCurrencies].join(', ') + '.'
+    ? record.name + ' · ' + catalog.length.toLocaleString('en-US') + (record.months ? ' entries across monthly price lists (' + Object.keys(record.months).sort().join(', ') + ')' : ' products loaded') + '. Available prices: ' + [...availableCurrencies].join(', ') + '.'
     : '';
   const warning = byId('catalog-warning');
   const report = record?.report;
   warning.hidden = !report?.skipped;
   warning.textContent = warning.hidden ? '' : report.skipped.toLocaleString('en-US') +
-    ' product rows skipped. Check the prices, currencies, and minimum quantities. Excel rows: ' +
+    ' product rows skipped. Check prices, including conflicting duplicates, currencies, and minimum quantities. Excel rows: ' +
     report.firstRows.join(', ') + (report.skipped > report.firstRows.length ? ', …' : '.');
   clearResult();
 }
@@ -558,6 +582,45 @@ function updateMapping(headerRow, choices) {
   mapBasis.value = detected.basis;
 }
 
+const catalogMonthNames = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+
+function catalogMonth(name) {
+  const label = name.trim();
+  const numeric = label.match(/^(\d{4})[-_ ](0?[1-9]|1[0-2])$/);
+  if (numeric) return numeric[1] + '-' + numeric[2].padStart(2, '0');
+  const named = label.match(/^([a-z]{3,9})[-_ ]+(\d{4})$/i);
+  if (!named) return '';
+  const month = catalogMonthNames.indexOf(named[1].slice(0,3).toLowerCase()) + 1;
+  return month ? named[2] + '-' + String(month).padStart(2, '0') : '';
+}
+
+function readMonthlyCatalog(book, name) {
+  const monthlySheets = book.SheetNames.map(sheet => [sheet, catalogMonth(sheet)]).filter(([,month]) => month);
+  if (!monthlySheets.length) return null;
+  const months = {};
+  const report = {skipped:0, firstRows:[]};
+  for (const [sheet, month] of monthlySheets) {
+    if (months[month]) throw new Error('More than one price list exists for ' + month + '.');
+    const mapping = importer.suggest(book, sheet);
+    if (!mapping?.ready) throw new Error('Could not detect product and price headers on ' + sheet + '.');
+    const result = {};
+    try {
+      months[month] = importer.read(book, sheet, mapping.headerRow, {...mapping.columns, rejectConflictingPrices:true}, result);
+    } catch (error) {
+      throw new Error(sheet + ': ' + error.message);
+    }
+    report.skipped += result.skipped;
+    for (const row of result.firstRows) {
+      if (report.firstRows.length < 10) report.firstRows.push(sheet + ' row ' + row);
+    }
+  }
+  return {name, months, report};
+}
+
+function productsForPoDate(record, creationDate) {
+  return record.months ? record.months[creationDate.slice(0, 7)] : record.products;
+}
+
 function applyPriceMapping() {
   if (!priceWorkbook || !mapHeader.value || !mapHeader.reportValidity()) return;
   const columns = Object.fromEntries(mappingFields.map(key => [key, Number(byId('map-' + key).value)]));
@@ -598,6 +661,13 @@ file.addEventListener('change', async () => {
     if (current !== selection) return;
     priceWorkbook = importer.workbook(buffer);
     priceFilename = workbook.name;
+    const monthly = readMonthlyCatalog(priceWorkbook, priceFilename);
+    if (monthly) {
+      loading = false;
+      showCatalog(monthly);
+      if (rememberPriceList.checked) storeCurrentPriceList();
+      return;
+    }
     const suggested = importer.suggest(priceWorkbook);
     if (!suggested) throw new Error('The workbook has no populated worksheets.');
     mapSheet.replaceChildren(...priceWorkbook.SheetNames
@@ -673,7 +743,7 @@ async function storeCurrentPriceList() {
 rememberPriceList.addEventListener('change', storeCurrentPriceList);
 
 priceListStorageOperation('read').then(record => {
-  if (!record?.products?.length || selection || storageRevision) return;
+  if ((!record?.products?.length && !record?.months) || selection || storageRevision) return;
   rememberPriceList.checked = true;
   showCatalog(record);
   priceStorageStatus.textContent = 'Price list restored from this browser.';
@@ -709,7 +779,17 @@ form.addEventListener('submit', event => {
     status.textContent = 'Enter the buyer company to generate a PO ID.';
     return;
   }
-  const request = code + ':' + cents;
+  const products = productsForPoDate(catalogRecord, creationDate);
+  const month = creationDate.slice(0, 7);
+  if (!products) {
+    status.textContent = 'No price list is available for ' + month + '.';
+    return;
+  }
+  if (!products.some(product => product[code])) {
+    status.textContent = 'No ' + code + ' prices in the selected price list.';
+    return;
+  }
+  const request = code + ':' + cents + ':' + month;
   const previous = request === lastRequest ? lastKey : '';
   generate.disabled = true;
   status.textContent = 'Finding an exact match…';
@@ -742,7 +822,7 @@ form.addEventListener('submit', event => {
     byId('po-creation-date').textContent = 'PO creation date: ' + creationDate;
     lines.replaceChildren();
     for (const item of data.lines) {
-      const product = catalog[item.index];
+      const product = products[item.index];
       const units = product.pack * item.packs;
       const row = lines.insertRow();
       row.insertCell().textContent = product.name;
@@ -753,7 +833,7 @@ form.addEventListener('submit', event => {
         row.insertCell().textContent = value;
       }
     }
-    const rows = poRows(catalog, data.lines, buyer, poId, creationDate);
+    const rows = poRows(products, data.lines, buyer, poId, creationDate);
     byId('po-buyer').hidden = !buyer;
     byId('po-buyer').textContent = buyer ? 'Buyer company: ' + buyer : '';
     const filename = poFileName(buyer, poId);
@@ -768,7 +848,7 @@ form.addEventListener('submit', event => {
     lastKey = data.key;
     generate.textContent = 'Generate again';
   };
-  worker.postMessage({ catalog, currency: code, target: cents, previous });
+  worker.postMessage({ catalog:products, currency: code, target: cents, previous });
 });
 
 function companyPoCode(key) {
@@ -1310,9 +1390,8 @@ batchFile.addEventListener('change', () => {
 
 batchGenerate.onclick = async () => {
   const file = batchFile.files[0];
-  const products = catalog;
+  const priceRecord = catalogRecord;
   const defaultCurrency = currency.value;
-  const priceCurrencies = availableCurrencies;
   batchRunning = batchFile.disabled = true;
   refreshBatchButton();
   clearBatchDownload();
@@ -1346,16 +1425,21 @@ batchGenerate.onclick = async () => {
         outcome.textContent = 'Invalid currency. Use USD or HKD.';
         continue;
       }
-      if (!priceCurrencies.has(code)) {
-        outcome.textContent = 'No ' + code + ' prices in the uploaded list.';
-        continue;
-      }
       if (!creationDate) {
         outcome.textContent = String(entry.date ?? '').trim() ? 'Invalid PO creation date. Use an Excel date or YYYY-MM-DD.' : 'Missing PO creation date.';
         continue;
       }
       if (!cents || !buyer) {
         outcome.textContent = !cents ? 'Invalid target amount' : 'Missing buyer company';
+        continue;
+      }
+      const products = productsForPoDate(priceRecord, creationDate);
+      if (!products) {
+        outcome.textContent = 'No price list is available for ' + creationDate.slice(0, 7) + '.';
+        continue;
+      }
+      if (!products.some(product => product[code])) {
+        outcome.textContent = 'No ' + code + ' prices in the selected price list.';
         continue;
       }
       const result = await new Promise((resolve, reject) => {

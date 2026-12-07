@@ -17,3 +17,5 @@ Batch input columns can be reordered. A Purchase Order Creation Date header supp
 PDF drafts list only products and total units. The batch ZIP contains a copy of the uploaded workbook with PO ID and PO Filename appended to the matching worksheet. XLSX inputs retain their original workbook formatting. Legacy XLS inputs are converted to XLSX.
 
 Small POs require 7–12 products at 5–15% per line. Medium POs start at USD 10,000 or HKD 80,000 and require 12–20 products at 3–15% per line. Large POs start at USD 50,000 or HKD 400,000 and require 20–30 products at 2–10% per line. PDF drafts can span up to two pages.
+
+Monthly workbooks use month-and-year sheet names such as Apr 2026. Single and batch POs select the exact sheet for their creation date. Missing months and conflicting duplicate prices are flagged.
